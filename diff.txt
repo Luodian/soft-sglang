@@ -1,0 +1,1837 @@
+diff --git a/python/sglang/srt/configs/model_config.py b/python/sglang/srt/configs/model_config.py
+index 13dacee3..36c505b0 100644
+--- a/python/sglang/srt/configs/model_config.py
++++ b/python/sglang/srt/configs/model_config.py
+@@ -47,6 +47,14 @@ class ModelConfig:
+         dtype: str = "auto",
+         quantization: Optional[str] = None,
+         override_config_file: Optional[str] = None,
++        # ==========
++        # begin of soft thinking
++        # ==========
++        enable_soft_thinking: Optional[bool] = None,
++        max_topk: Optional[int] = None,
++        # ==========
++        # end of soft thinking
++        # ==========
+     ) -> None:
+ 
+         self.model_path = model_path
+@@ -196,6 +204,15 @@ class ModelConfig:
+         self.hf_eos_token_id = self.get_hf_eos_token_id()
+         self.image_token_id = getattr(self.hf_config, "image_token_id", None)
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.enable_soft_thinking = enable_soft_thinking
++        self.max_topk = max_topk
++        # ==========
++        # end of soft thinking
++        # ==========
++
+     # adapted from https://github.com/vllm-project/vllm/blob/main/vllm/config.py#L289
+     def get_total_num_kv_heads(self) -> int:
+         """Returns the total number of KV heads."""
+diff --git a/python/sglang/srt/layers/logits_processor.py b/python/sglang/srt/layers/logits_processor.py
+index 4958c6d0..cc4fd8e6 100644
+--- a/python/sglang/srt/layers/logits_processor.py
++++ b/python/sglang/srt/layers/logits_processor.py
+@@ -74,6 +74,15 @@ class LogitsProcessorOutput:
+     input_token_ids_logprobs_val: Optional[List] = None
+     input_token_ids_logprobs_idx: Optional[List] = None
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    topk_probs: Optional[torch.Tensor] = None
++    topk_indices: Optional[torch.Tensor] = None
++    # ==========
++    # end of soft thinking
++    # ==========
++
+ 
+ @dataclasses.dataclass
+ class LogitsMetadata:
+diff --git a/python/sglang/srt/layers/sampler.py b/python/sglang/srt/layers/sampler.py
+index 61177b3a..8c4d371b 100644
+--- a/python/sglang/srt/layers/sampler.py
++++ b/python/sglang/srt/layers/sampler.py
+@@ -5,6 +5,15 @@ import torch
+ import torch.distributed as dist
+ from torch import nn
+ 
++# ==========
++# begin of soft thinking
++# ==========
++import triton
++import triton.language as tl
++# ==========
++# end of soft thinking
++# ==========
++
+ from sglang.srt.distributed import get_tensor_model_parallel_group
+ from sglang.srt.layers.dp_attention import get_attention_tp_group
+ from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+@@ -42,6 +51,13 @@ class Sampler(nn.Module):
+         return_logprob: bool,
+         top_logprobs_nums: List[int],
+         token_ids_logprobs: List[List[int]],
++        # ==========
++        # begin of soft thinking
++        # ==========
++        enable_soft_thinking: bool = False,
++        # ==========
++        # end of soft thinking
++        # ==========
+     ):
+         """Run a sampler & compute logprobs and update logits_output accordingly.
+ 
+@@ -56,6 +72,13 @@ class Sampler(nn.Module):
+                 performs sampling in draft workers.
+         """
+         logits = logits_output.next_token_logits
++        # ==========
++        # begin of soft thinking
++        # ==========
++        probs_clone = None
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+         # Apply the custom logit processors if registered in the sampling info.
+         if sampling_info.has_custom_logit_processor:
+@@ -71,9 +94,33 @@ class Sampler(nn.Module):
+ 
+         if sampling_info.is_all_greedy:
+             # Use torch.argmax if all requests use greedy sampling
+-            batch_next_token_ids = torch.argmax(logits, -1)
++            # ==========
++            # begin of soft thinking
++            # ==========
+             if return_logprob:
+                 logprobs = torch.nn.functional.log_softmax(logits, dim=-1)
++            batch_next_token_ids = torch.argmax(logits, -1)
++            # TODO: 需要修改
++            if enable_soft_thinking:
++                # logits_output.topk_probs, logits_output.topk_indices 
++                logits.div_(sampling_info.temperatures)
++                logits[:] = torch.softmax(logits, dim=-1)
++                probs = logits
++                del logits
++                # determine how many top-k to keep (at least 1)
++                # 只用argmax，不用topk以提升速度
++                max_k = max(1, sampling_info.max_topk if sampling_info.max_topk is not None else 1)
++                logits_output.topk_probs = torch.zeros(probs.shape[0], max_k, dtype=probs.dtype, device=probs.device)
++                logits_output.topk_indices = torch.zeros(probs.shape[0], max_k, dtype=torch.long, device=probs.device)
++                
++                # 取对应位置的概率，其余为0
++                logits_output.topk_probs[:, 0] = torch.gather(probs, 1, batch_next_token_ids.unsqueeze(1)).squeeze(1)
++                logits_output.topk_indices[:, 0] = batch_next_token_ids
++            # ==========
++            # end of soft thinking
++            # ==========
++            else:
++                pass
+         else:
+             # Post process logits
+             logits.div_(sampling_info.temperatures)
+@@ -91,40 +138,66 @@ class Sampler(nn.Module):
+                     logprobs = torch.log(
+                         top_p_normalize_probs_torch(probs, sampling_info.top_ps)
+                     ).clamp(min=torch.finfo(probs.dtype).min)
++                # ==========
++                # begin of soft thinking
++                # ==========
++                if enable_soft_thinking:
++                    batch_next_token_ids = top_k_top_p_min_p_dirichlet_alpha_sampling_from_probs_torch_optimized(
++                        probs,
++                        logits_output,
++                        sampling_info
++                    )
++                # ==========
++                # end of soft thinking
++                # ==========
++                else:
++                    max_top_k_round, batch_size = 32, probs.shape[0]
++                    if sampling_info.need_min_p_sampling:
++                        probs = top_k_renorm_prob(probs, sampling_info.top_ks)
++                        probs = top_p_renorm_prob(probs, sampling_info.top_ps)
++                        batch_next_token_ids = min_p_sampling_from_probs(
++                            probs, sampling_info.min_ps
++                        )
++                    else:
++                        # Check Nan will throw exception, only check when crash_on_warnings is True
++                        check_nan = self.use_nan_detection and crash_on_warnings()
++                        batch_next_token_ids = top_k_top_p_sampling_from_probs(
++                            probs,
++                            sampling_info.top_ks,
++                            sampling_info.top_ps,
++                            filter_apply_order="joint",
++                            check_nan=check_nan,
++                        )
+ 
+-                max_top_k_round, batch_size = 32, probs.shape[0]
+-                if sampling_info.need_min_p_sampling:
+-                    probs = top_k_renorm_prob(probs, sampling_info.top_ks)
+-                    probs = top_p_renorm_prob(probs, sampling_info.top_ps)
+-                    batch_next_token_ids = min_p_sampling_from_probs(
+-                        probs, sampling_info.min_ps
++            elif global_server_args_dict["sampling_backend"] == "pytorch":
++                # A slower fallback implementation with torch native operations.
++                # ==========
++                # begin of soft thinking
++                # ==========
++                if enable_soft_thinking:
++                    batch_next_token_ids = top_k_top_p_min_p_dirichlet_alpha_sampling_from_probs_torch_optimized(
++                        probs,
++                        logits_output,
++                        sampling_info
+                     )
++                # ==========
++                # end of soft thinking
++                # ==========
+                 else:
+-                    # Check Nan will throw exception, only check when crash_on_warnings is True
+-                    check_nan = self.use_nan_detection and crash_on_warnings()
+-                    batch_next_token_ids = top_k_top_p_sampling_from_probs(
++                    batch_next_token_ids = top_k_top_p_min_p_sampling_from_probs_torch(
+                         probs,
+                         sampling_info.top_ks,
+                         sampling_info.top_ps,
+-                        filter_apply_order="joint",
+-                        check_nan=check_nan,
++                        sampling_info.min_ps,
++                        sampling_info.need_min_p_sampling,
+                     )
+ 
+-            elif global_server_args_dict["sampling_backend"] == "pytorch":
+-                # A slower fallback implementation with torch native operations.
+-                batch_next_token_ids = top_k_top_p_min_p_sampling_from_probs_torch(
+-                    probs,
+-                    sampling_info.top_ks,
+-                    sampling_info.top_ps,
+-                    sampling_info.min_ps,
+-                    sampling_info.need_min_p_sampling,
+-                )
+-
+                 if return_logprob:
+                     # clamp to avoid -inf
+                     logprobs = torch.log(
+                         top_p_normalize_probs_torch(probs, sampling_info.top_ps)
+                     ).clamp(min=torch.finfo(probs.dtype).min)
++                
+             else:
+                 raise ValueError(
+                     f"Invalid sampling backend: {global_server_args_dict['sampling_backend']}"
+@@ -268,3 +341,334 @@ def get_token_ids_logprobs(logprobs: torch.Tensor, token_ids_logprobs: List[List
+             output_token_ids_logprobs_idx.append([])
+ 
+     return output_token_ids_logprobs_val, output_token_ids_logprobs_idx
++
++
++def top_k_top_p_min_p_dirichlet_alpha_sampling_from_probs_torch(
++    probs: torch.Tensor,
++    logits_output: LogitsProcessorOutput,
++    sampling_info: SamplingBatchInfo,
++):
++    """A top-k, top-p and min-p sampling implementation with native pytorch operations."""
++    temperature = sampling_info.temperatures
++    top_p = sampling_info.top_ps
++    top_k = sampling_info.top_ks
++    min_p = sampling_info.min_ps
++
++    # replace with after thinking sampling params where soft_thinking_modes is False
++    if any(~sampling_info.soft_thinking_modes):
++        temperature[~sampling_info.soft_thinking_modes] = sampling_info.after_thinking_temperatures[~sampling_info.soft_thinking_modes]
++        top_p[~sampling_info.soft_thinking_modes] = sampling_info.after_thinking_top_ps[~sampling_info.soft_thinking_modes]
++        top_k[~sampling_info.soft_thinking_modes] = sampling_info.after_thinking_top_ks[~sampling_info.soft_thinking_modes]
++        min_p[~sampling_info.soft_thinking_modes] = sampling_info.after_thinking_min_ps[~sampling_info.soft_thinking_modes]
++
++
++    probs_sort, probs_idx = torch.topk(probs, k=sampling_info.max_topk, dim=-1, largest=True, sorted=True)
++    probs_sum = torch.cumsum(probs_sort, dim=-1)
++
++    top_k_mask = torch.arange(0, probs_sort.shape[-1], device=probs_sort.device).view(1, -1) >= sampling_info.top_ks.view(-1, 1)
++    probs_sort.masked_fill_(top_k_mask, 0.0)
++
++    top_p_mask = (probs_sum - probs_sort) > sampling_info.top_ps.view(-1, 1)
++    probs_sort.masked_fill_(top_p_mask, 0.0)
++
++    if sampling_info.need_min_p_sampling or sampling_info.need_after_thinking_min_p_sampling:
++        min_p_thresholds = probs_sort[:, 0] * sampling_info.min_ps
++        min_p_mask = probs_sort < min_p_thresholds.unsqueeze(1)
++        probs_sort.masked_fill_(min_p_mask, 0.0)
++
++    topk_probs = probs_sort # keep the original probs, will norm when do weighted embedding
++    topk_indices = probs_idx  # (B, max_k)
++
++    # Dirichlet sampling around existing topk_probs distribution
++    # first normalize topk_probs to sum to 1 for proper concentration parameters
++    normed = topk_probs / (topk_probs.sum(dim=-1, keepdim=True))
++    # concentration parameters = normalized probs * dirichlet_alphas
++    conc = normed * sampling_info.dirichlet_alphas.view(-1, 1)
++    gamma_dist = torch.distributions.Gamma(conc, torch.ones_like(conc))
++    gamma_samples = gamma_dist.sample()
++    dirichlet_weights = gamma_samples / gamma_samples.sum(dim=-1, keepdim=True)
++    # 对 dirichlet_weights 按大小降序排序，并根据排序结果重排 topk_probs 和 topk_indices
++    sorted_weights, sorted_idx = torch.sort(dirichlet_weights, dim=-1, descending=True)
++    # 将 topk_probs 换成排序后的 dirichlet 权重
++    dirichlet_topk_probs = sorted_weights
++    # 根据排序索引重排原先的 topk_indices
++    dirichlet_topk_indices = torch.gather(topk_indices, dim=1, index=sorted_idx)
++
++
++    # Mode 0: one-hot 和采样索引
++    sampled_indices = torch.multinomial(topk_probs, num_samples=1)  # (B, 1)
++    one_hot_probs = torch.zeros_like(topk_probs, dtype=logits_output.hidden_states.dtype).scatter_(1, sampled_indices, 1.0)  # (B, max_k)
++    sampled_token_ids = torch.gather(probs_idx, dim=1, index=sampled_indices)  # (B, 1)
++    one_hot_indices = torch.zeros_like(topk_indices, dtype=topk_indices.dtype).scatter_(1, sampled_indices, sampled_token_ids)  # (B, max_k)
++
++    # 根据 soft_thinking_modes 合并
++    soft_thinking_modes = sampling_info.soft_thinking_modes
++    one_hot_probs[soft_thinking_modes] = dirichlet_topk_probs[soft_thinking_modes].to(logits_output.hidden_states.dtype)
++    one_hot_indices[soft_thinking_modes] = dirichlet_topk_indices[soft_thinking_modes]
++    combined_probs = one_hot_probs
++    combined_indices = one_hot_indices
++
++    # Store the results separately
++    logits_output.topk_probs = combined_probs  # (B, K)
++    logits_output.topk_indices = combined_indices  # (B, K)
++
++    # 取第一个作为代表的token id
++    # int32 range is enough to represent the token ids
++    combined_indices = combined_indices.to(torch.int32)
++    batch_next_token_ids = combined_indices[:, 0]
++    return batch_next_token_ids
++
++
++# --- Triton Kernel ---
++@triton.jit
++def _filter_probs_kernel(
++    probs_ptr,          # Pointer to input top-k probabilities (B, max_k)
++    probs_sum_ptr,      # Pointer to precomputed cumsum (B, max_k)
++    filtered_probs_ptr, # Pointer to output filtered probabilities (B, max_k)
++    top_p_ptr,          # Pointer to top_p values (B,)
++    top_k_ptr,          # Pointer to top_k values (B,) - float but used as int limit
++    min_p_ptr,          # Pointer to min_p values (B,)
++    apply_min_p_mask_ptr, # Pointer to boolean mask indicating if min_p applies (B,)
++    max_k,              # Dimension of the top-k probabilities
++    stride_probs_batch, # Stride for probs/cumsum/output batch dim
++    stride_probs_k,     # Stride for probs/cumsum/output k dim
++    stride_params,      # Stride for param vectors (top_p, top_k, min_p, apply_min_p)
++    BLOCK_SIZE_K: tl.constexpr, # Block size for the k dimension
++    DTYPE: tl.constexpr # Match the dtype of probs (e.g., tl.float16)
++):
++    # --- Kernel Setup ---
++    batch_idx = tl.program_id(axis=0)
++
++    # --- Load per-row parameters ---
++    param_offset = batch_idx * stride_params
++    top_p_val = tl.load(top_p_ptr + param_offset).to(DTYPE)
++    top_k_val = tl.load(top_k_ptr + param_offset).to(tl.int32) # Cast to int for comparison
++    min_p_val = tl.load(min_p_ptr + param_offset).to(DTYPE)
++    apply_min_p = tl.load(apply_min_p_mask_ptr + param_offset)
++
++    # --- Process probabilities in blocks ---
++    # Initialize min_p_threshold with the correct DTYPE
++    min_p_threshold = tl.zeros((), dtype=DTYPE) # Correct way to initialize with DTYPE
++
++    # Calculate min_p_threshold once before the loop if apply_min_p is true
++    if apply_min_p:
++         # Load original k=0 prob and cumsum
++         # Ensure loading respects DTYPE
++         first_prob_k0_orig = tl.load(probs_ptr + batch_idx * stride_probs_batch).to(DTYPE)
++         first_prob_k0_cumsum = tl.load(probs_sum_ptr + batch_idx * stride_probs_batch).to(DTYPE)
++
++         # Check if k=0 passed k and p filters
++         first_prob_passes_k = 0 < top_k_val
++         # Use '>' for original top-p masking condition
++         first_prob_passes_p = ~((first_prob_k0_cumsum - first_prob_k0_orig) > top_p_val)
++
++         if first_prob_passes_k and first_prob_passes_p:
++             # If k=0 survived k/p, use its value for threshold
++             # Calculation result should naturally be DTYPE if inputs are DTYPE
++             min_p_threshold = first_prob_k0_orig * min_p_val
++         # else: min_p_threshold remains 0.0 (of DTYPE)
++
++
++    for k_start in range(0, tl.cdiv(max_k, BLOCK_SIZE_K)):
++        offs_k = k_start * BLOCK_SIZE_K + tl.arange(0, BLOCK_SIZE_K)
++        mask_k = offs_k < max_k # Boundary check for k dimension
++
++        # Calculate pointers
++        base_offset = batch_idx * stride_probs_batch
++        offs_block = offs_k * stride_probs_k
++        probs_block_ptr = probs_ptr + base_offset + offs_block
++        probs_sum_block_ptr = probs_sum_ptr + base_offset + offs_block
++        filtered_probs_block_ptr = filtered_probs_ptr + base_offset + offs_block
++
++        # Load data, using 0.0 literal (Triton handles type promotion correctly here)
++        # Ensure loaded data is cast to DTYPE if necessary, although loads usually infer correctly
++        current_probs = tl.load(probs_block_ptr, mask=mask_k, other=0.0).to(DTYPE)
++        current_probs_sum = tl.load(probs_sum_block_ptr, mask=mask_k, other=0.0).to(DTYPE)
++
++        # --- Apply Filtering Masks ---
++        # 1. Top-K Mask: Keep if index < top_k_val
++        filter_mask_k = offs_k < top_k_val
++
++        # 2. Top-P Mask: Keep if not ((probs_sum - current_probs) > top_p_val)
++        filter_mask_p = ~((current_probs_sum - current_probs) > top_p_val) # Match original '>' logic
++
++        # Combine k and p masks
++        combined_filter_mask = filter_mask_k & filter_mask_p
++
++        # 3. Min-P Mask (Conditional and based on pre-calculated threshold)
++        final_filter_mask = combined_filter_mask # Start with k/p mask
++        if apply_min_p:
++            # Mask OUT condition: (prob < threshold)
++            # We already checked min_p_val > 0 via apply_min_p flag
++            mask_out_min_p = (current_probs < min_p_threshold)
++            # Update final mask: must pass k/p AND NOT be masked by min_p
++            final_filter_mask = final_filter_mask & (~mask_out_min_p)
++
++        # Apply the final combined mask
++        # Ensure the 'other' value in tl.where also matches DTYPE if needed, 0.0 literal is often fine.
++        final_filtered_probs = tl.where(final_filter_mask, current_probs, 0.0)
++
++        # Store the result
++        tl.store(filtered_probs_block_ptr, final_filtered_probs, mask=mask_k)
++
++# --- Triton Wrapper Function ---
++def apply_triton_filtering(
++    probs_sort: torch.Tensor,
++    top_p: torch.Tensor,
++    top_k: torch.Tensor,
++    min_p: torch.Tensor,
++    apply_min_p_mask: torch.Tensor,
++    max_k: int
++) -> torch.Tensor:
++    """
++    Applies top-k, top-p, and min-p filtering using a Triton kernel.
++
++    Args:
++        probs_sort: Tensor of shape (B, max_k), sorted top-k probabilities.
++        top_p: Tensor of shape (B,), top-p values for each row.
++        top_k: Tensor of shape (B,), top-k values (float) for each row.
++        min_p: Tensor of shape (B,), min_p values for each row.
++        apply_min_p_mask: Tensor of shape (B,), boolean indicating if min_p active.
++        max_k: Integer, the size of the k dimension (must match probs_sort.shape[1]).
++
++    Returns:
++        Tensor of shape (B, max_k) with filtered probabilities.
++    """
++    assert probs_sort.is_cuda, "Input tensor must be on CUDA"
++    assert probs_sort.dim() == 2, "Input probs must be 2D (B, max_k)"
++    assert top_p.dim() == 1 and top_k.dim() == 1 and min_p.dim() == 1
++    assert apply_min_p_mask.dim() == 1
++    assert probs_sort.shape[0] == top_p.shape[0] == top_k.shape[0] == min_p.shape[0] == apply_min_p_mask.shape[0]
++    assert probs_sort.shape[1] == max_k
++
++    batch_size = probs_sort.shape[0]
++    input_dtype = probs_sort.dtype # e.g., torch.float16
++
++    # --- Precompute Cumsum (matches PyTorch logic) ---
++    probs_sum = torch.cumsum(probs_sort, dim=-1)
++
++    # --- Prepare Output Tensor ---
++    filtered_probs = torch.empty_like(probs_sort)
++
++    # --- Kernel Launch Setup ---
++    # Ensure parameters are contiguous if needed, though Triton handles strides
++    # top_p = top_p.contiguous()
++    # top_k = top_k.contiguous() # Ensure float type matches kernel expectations if used directly
++    # min_p = min_p.contiguous()
++    # apply_min_p_mask = apply_min_p_mask.contiguous()
++
++    # Define block size (tuneable)
++    BLOCK_SIZE_K = 128 # Example, adjust based on max_k and GPU arch
++
++    # Define grid size (one program instance per batch item)
++    grid = (batch_size,)
++
++    # Determine Triton dtype
++    if input_dtype == torch.float16:
++        TRITON_DTYPE = tl.float16
++    elif input_dtype == torch.float32:
++        TRITON_DTYPE = tl.float32
++    elif input_dtype == torch.bfloat16:
++        TRITON_DTYPE = tl.bfloat16
++    else:
++        raise TypeError(f"Unsupported dtype: {input_dtype}")
++
++    # Launch the kernel
++    _filter_probs_kernel[grid](
++        probs_sort,         # Pass tensor directly, Triton handles pointers
++        probs_sum,          # Pass precomputed cumsum
++        filtered_probs,
++        top_p,
++        top_k,              # Pass float top_k
++        min_p,
++        apply_min_p_mask,   # Pass boolean tensor
++        max_k,
++        probs_sort.stride(0), probs_sort.stride(1), # Strides for probs/sum/output
++        top_p.stride(0),    # Stride for param vectors (assuming contiguous)
++        BLOCK_SIZE_K=BLOCK_SIZE_K,
++        DTYPE=TRITON_DTYPE,
++        # num_warps=4,      # Optional: Tuning parameter
++        # num_stages=3,     # Optional: Tuning parameter
++    )
++
++    return filtered_probs
++
++
++# --- Updated Optimized Function using Triton ---
++def top_k_top_p_min_p_dirichlet_alpha_sampling_from_probs_torch_optimized(
++    probs: torch.Tensor,
++    logits_output: LogitsProcessorOutput,
++    sampling_info: SamplingBatchInfo,
++):
++    """Optimized sampling using Triton kernel for filtering."""
++    hidden_dtype = logits_output.hidden_states.dtype # Output embedding dtype
++
++    # Opt 1: Parameter Selection
++    soft_mask = sampling_info.soft_thinking_modes # Shape (B,)
++    top_p = torch.where(soft_mask, sampling_info.top_ps, sampling_info.after_thinking_top_ps)
++    top_k = torch.where(soft_mask, sampling_info.top_ks, sampling_info.after_thinking_top_ks)
++    min_p = torch.where(soft_mask, sampling_info.min_ps, sampling_info.after_thinking_min_ps)
++    dirichlet_alpha = sampling_info.dirichlet_alphas
++
++    max_k = max(1, sampling_info.max_topk)
++    # top_k_val = torch.clamp(top_k, min=1, max=max_k).long() # Keep top_k as float for kernel
++
++    # --- Perform Top-K in PyTorch ---
++    # Ensure probs are on CUDA and potentially convert dtype if kernel expects specific type
++    # For simplicity, assume input probs dtype is suitable (e.g., float16)
++    probs_sort, probs_idx = torch.topk(probs, k=max_k, dim=-1, largest=True, sorted=True)
++
++    # --- Apply Filtering using Triton Kernel ---
++    # Determine if min_p needs applying for any row based on flags and values
++    apply_min_p_flags = sampling_info.need_min_p_sampling or sampling_info.need_after_thinking_min_p_sampling
++    apply_min_p_mask = (min_p > 0) & apply_min_p_flags
++
++    final_filtered_probs = apply_triton_filtering(
++        probs_sort, top_p, top_k, min_p, apply_min_p_mask, max_k
++    )
++    final_filtered_indices = probs_idx # Indices remain the same
++
++    # --- Compute BOTH paths fully using PyTorch (post-Triton filtering) ---
++    # Uses final_filtered_probs from Triton kernel
++
++    # Dirichlet Path Components (Calculated fully)
++    if sampling_info.is_all_no_noise:
++        normed_probs_dir = final_filtered_probs / (final_filtered_probs.sum(dim=-1, keepdim=True) + 1e-9)
++        normed_probs_dir = torch.nan_to_num(normed_probs_dir, nan=0.0)
++        conc = normed_probs_dir * dirichlet_alpha.view(-1, 1)
++        conc = torch.clamp(conc, min=1e-9)
++        gamma_dist = torch.distributions.Gamma(conc, torch.ones_like(conc))
++        gamma_samples = gamma_dist.sample() # Sampled for all rows
++        dirichlet_weights = gamma_samples / (gamma_samples.sum(dim=-1, keepdim=True) + 1e-9)
++        dirichlet_weights = torch.nan_to_num(dirichlet_weights, nan=0.0)
++        sorted_dirichlet_weights, sorted_dirichlet_rank_idx = torch.sort(dirichlet_weights, dim=-1, descending=True)
++        dirichlet_path_probs = sorted_dirichlet_weights.to(hidden_dtype)
++        dirichlet_path_indices = torch.gather(final_filtered_indices, dim=1, index=sorted_dirichlet_rank_idx)
++    else:
++        dirichlet_path_probs = final_filtered_probs.to(hidden_dtype)
++        dirichlet_path_indices = final_filtered_indices
++
++    # Standard Multinomial Path Components (Calculated fully)
++    probs_for_sampling = final_filtered_probs / (final_filtered_probs.sum(dim=-1, keepdim=True) + 1e-9)
++    probs_for_sampling = torch.nan_to_num(probs_for_sampling, nan=0.0)
++    all_zero_mask_std = (probs_for_sampling.sum(dim=-1) == 0)
++    if torch.any(all_zero_mask_std):
++       probs_for_sampling[all_zero_mask_std, 0] = 1.0
++    sampled_indices_std = torch.multinomial(probs_for_sampling, num_samples=1) # Sampled for all rows
++    sampled_token_ids_std = torch.gather(final_filtered_indices, dim=1, index=sampled_indices_std)
++    std_path_probs = torch.zeros_like(final_filtered_probs, dtype=hidden_dtype).scatter_(1, sampled_indices_std, 1.0)
++    std_path_indices = torch.zeros_like(final_filtered_indices).scatter_(1, sampled_indices_std, sampled_token_ids_std)
++
++    # --- Combine based on soft_thinking_modes using torch.where ---
++    soft_mask_expanded = soft_mask.view(-1, 1) # (B, 1)
++    final_topk_probs = torch.where(soft_mask_expanded, dirichlet_path_probs, std_path_probs)
++    final_topk_indices = torch.where(soft_mask_expanded, dirichlet_path_indices, std_path_indices)
++
++    # Store results
++    logits_output.topk_probs = final_topk_probs
++    logits_output.topk_indices = final_topk_indices
++
++    # Return value using original's logic
++    batch_next_token_ids = final_topk_indices[:, 0]
++
++    return batch_next_token_ids.to(torch.int32)
+diff --git a/python/sglang/srt/layers/vocab_parallel_embedding.py b/python/sglang/srt/layers/vocab_parallel_embedding.py
+index ebc148fe..f1a03ab0 100644
+--- a/python/sglang/srt/layers/vocab_parallel_embedding.py
++++ b/python/sglang/srt/layers/vocab_parallel_embedding.py
+@@ -488,6 +488,80 @@ class VocabParallelEmbedding(torch.nn.Module):
+         else:
+             output = output_parallel
+         return output
++    # ==========
++    # begin of soft thinking
++    # ==========
++    # topk_probs is not None and topk_indices
++    def weighted_forward(self, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
++        """Single-GPU weighted embedding forward.
++
++        Args:
++            topk_probs: [B, K] tensor of probabilities for top-K tokens.
++            topk_indices: [B, K] tensor of token indices for top-K tokens.
++
++        Returns:
++            hidden_states: [B, D] weighted embedding.
++        """
++
++        # Validate inputs
++        assert topk_probs.shape == topk_indices.shape, "topk_probs and topk_indices must have same shape."
++
++        # Use quant_method.embedding for consistency
++        topk_embeddings = self.quant_method.embedding(self, topk_indices.long())  # [B, K, D]
++        # Normalize probs to sum to 1.0 along last dim.
++        topk_probs = topk_probs / topk_probs.sum(dim=-1, keepdim=True) # do norm here
++        hidden_states = torch.sum(topk_probs.unsqueeze(-1) * topk_embeddings, dim=1, dtype=topk_embeddings.dtype)  # [B, D]
++        return hidden_states
++
++    def weighted_forward_tp(self, topk_probs: torch.Tensor, topk_indices: torch.Tensor) -> torch.Tensor:
++        """Tensor Parallel weighted embedding forward.
++
++        Args:
++            topk_probs: [B, K] tensor of probabilities for top-K tokens.
++            topk_indices: [B, K] tensor of token indices for top-K tokens.
++
++        Returns:
++            hidden_states: [B, D] weighted embedding after TP all-reduce.
++        """
++        # Validate inputs
++        assert topk_probs.shape == topk_indices.shape, "topk_probs and topk_indices must have same shape."
++        masked_indices, input_mask = self.get_masked_indices_and_mask(
++            topk_indices,
++            self.shard_indices.org_vocab_start_index,
++            self.shard_indices.org_vocab_end_index,
++        )
++        topk_embeddings: torch.Tensor = self.quant_method.embedding(self, masked_indices.long())  # [B, K, D]
++        input_mask = input_mask.unsqueeze(-1)  # [B, K, 1]
++        topk_embeddings.masked_fill_(input_mask, 0)  # Zero out invalid indices
++        hidden_states_parallel = torch.sum(
++            topk_probs.unsqueeze(-1) * topk_embeddings, dim=1, dtype=topk_embeddings.dtype
++        )  # [B, D]
++        hidden_states = tensor_model_parallel_all_reduce(hidden_states_parallel)
++        return hidden_states
++    def get_masked_indices_and_mask(
++        self,
++        indices: torch.Tensor,
++        org_vocab_start_index: int,
++        org_vocab_end_index: int,
++    ) -> Tuple[torch.Tensor, torch.Tensor]:
++        """Map indices to current GPU's vocab shard and generate mask.
++
++        Args:
++            indices: [B, K] tensor of token indices.
++            org_vocab_start_index: Start index of current GPU's vocab shard.
++            org_vocab_end_index: End index of current GPU's vocab shard.
++
++        Returns:
++            masked_indices: [B, K] mapped indices for current shard.
++            vocab_mask: [B, K] boolean mask (True for invalid indices).
++        """
++        vocab_mask = (indices >= org_vocab_start_index) & (indices < org_vocab_end_index)
++        valid_offset = org_vocab_start_index * vocab_mask
++        masked_indices = vocab_mask * (indices - valid_offset)
++        return masked_indices, ~vocab_mask
++    # ==========
++    # end of soft thinking
++    # ==========
+ 
+     def extra_repr(self) -> str:
+         s = f"num_embeddings={self.num_embeddings_per_partition}"
+diff --git a/python/sglang/srt/managers/detokenizer_manager.py b/python/sglang/srt/managers/detokenizer_manager.py
+index aeae266e..741b5b22 100644
+--- a/python/sglang/srt/managers/detokenizer_manager.py
++++ b/python/sglang/srt/managers/detokenizer_manager.py
+@@ -229,6 +229,14 @@ class DetokenizerManager:
+             output_token_ids_logprobs_val=recv_obj.output_token_ids_logprobs_val,
+             output_token_ids_logprobs_idx=recv_obj.output_token_ids_logprobs_idx,
+             output_hidden_states=recv_obj.output_hidden_states,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            output_topk_probs_list=recv_obj.output_topk_probs_list,
++            output_topk_indices_list=recv_obj.output_topk_indices_list,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+ 
+     def handle_multimodal_decode_req(self, recv_obj: BatchMultimodalDecodeReq):
+diff --git a/python/sglang/srt/managers/io_struct.py b/python/sglang/srt/managers/io_struct.py
+index 174656b2..08d90dc2 100644
+--- a/python/sglang/srt/managers/io_struct.py
++++ b/python/sglang/srt/managers/io_struct.py
+@@ -601,6 +601,16 @@ class BatchTokenIDOut:
+     # Hidden states
+     output_hidden_states: List[List[float]]
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    # Soft thinking
++    output_topk_probs_list: List[List[List[float]]]
++    output_topk_indices_list: List[List[List[int]]]
++    # ==========
++    # end of soft thinking
++    # ==========
++
+ 
+ @dataclass
+ class BatchMultimodalDecodeReq:
+@@ -648,6 +658,14 @@ class BatchStrOut:
+     # Hidden states
+     output_hidden_states: List[List[float]]
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    output_topk_probs_list: List[List[List[float]]]
++    output_topk_indices_list: List[List[List[int]]]
++    # ==========
++    # end of soft thinking
++    # ==========
+ 
+ @dataclass
+ class BatchMultimodalOut:
+diff --git a/python/sglang/srt/managers/schedule_batch.py b/python/sglang/srt/managers/schedule_batch.py
+index 314dbbd2..634495b0 100644
+--- a/python/sglang/srt/managers/schedule_batch.py
++++ b/python/sglang/srt/managers/schedule_batch.py
+@@ -407,6 +407,14 @@ class Req:
+         bootstrap_host: Optional[str] = None,
+         bootstrap_port: Optional[int] = None,
+         bootstrap_room: Optional[int] = None,
++        # ==========
++        # begin of soft thinking
++        # ==========
++        enable_soft_thinking: bool = False,
++        max_topk: Optional[int] = None,
++        # ==========
++        # end of soft thinking
++        # ==========
+     ):
+         # Input and output info
+         self.rid = rid
+@@ -563,6 +571,32 @@ class Req:
+         # We use `tmp_end_idx` to store the end index of the kv cache to send.
+         self.tmp_end_idx: int = -1
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.enable_soft_thinking = enable_soft_thinking
++        if self.enable_soft_thinking:
++            self.sampling_params.post_init_soft_thinking_mode()
++            # 正确初始化方式
++            self.topk_prob = torch.empty(
++                max_topk,  # 注意：直接传尺寸数字，不要用元组
++                dtype=torch.bfloat16,
++                device=torch.device('cuda:0')  # 明确指定设备索引
++            ).fill_(float('nan'))
++
++            self.topk_idx = torch.full(
++                (max_topk,),  # full()可以接受元组
++                -1,
++                dtype=torch.int64,
++                device=torch.device('cuda:0')
++            )
++            # NOTE: 输入的部分暂时不进行保留。 shape: [output_len, K]
++            self.output_topk_prob_list = []
++            self.output_topk_idx_list = []
++        # ==========
++        # end of soft thinking
++        # ==========
++
+     @property
+     def seqlen(self):
+         return len(self.origin_input_ids) + len(self.output_ids)
+@@ -682,6 +716,45 @@ class Req:
+                 if stop_str in tail_str or stop_str in self.decoded_text:
+                     self.finished_reason = FINISH_MATCHED_STR(matched=stop_str)
+                     return
++    # ==========
++    # begin of soft thinking
++    # ==========
++    def update_topk_info(self, logits_output, index):
++        # 更新 topk 信息
++        self.topk_prob = logits_output.topk_probs[index]
++        self.topk_idx = logits_output.topk_indices[index]
++        last_token_id = self.output_ids[-1]
++
++        if self.sampling_params.soft_thinking_mode:
++            tail_str = self.tokenizer.decode(
++                self.output_ids[-(self.sampling_params.stop_str_max_len + 1) :]
++            )
++
++            if self.sampling_params.think_end_str in tail_str:
++                # 退出 soft thinking 模式并将 topk 设置为 one-hot
++                self.sampling_params.soft_thinking_mode = False
++                self.topk_prob = torch.zeros_like(self.topk_prob)
++                self.topk_idx = torch.zeros_like(self.topk_idx)
++                self.topk_prob[0] = 1.0
++                self.topk_idx[0] = last_token_id
++        else:
++            self.topk_idx[0] = last_token_id
++
++        # 仅在未完成时记录 topk 信息
++        if not self.finished():
++            # defer CPU transfer: store GPU tensors and convert at the end
++            self.output_topk_prob_list.append(self.topk_prob)
++            self.output_topk_idx_list.append(self.topk_idx)
++
++    def get_output_topk_prob_list(self):
++        # move stacked tensors to CPU and convert to list once
++        return torch.stack(self.output_topk_prob_list, dim=0).cpu().tolist()
++
++    def get_output_topk_idx_list(self):
++        return torch.stack(self.output_topk_idx_list, dim=0).cpu().tolist()
++    # ==========
++    # end of soft thinking
++    # ==========
+ 
+     def reset_for_retract(self):
+         self.prefix_indices = []
+@@ -792,6 +865,18 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+     # Whether to return hidden states
+     return_hidden_states: bool = False
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    # For soft thinking mode
++    enable_soft_thinking: bool = None
++    max_topk: Optional[int] = None
++    topk_probs: Optional[torch.Tensor] = None
++    topk_indices: Optional[torch.Tensor] = None
++    # ==========
++    # end of soft thinking
++    # ==========
++
+     @classmethod
+     def init_new(
+         cls,
+@@ -820,6 +905,14 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+             spec_algorithm=spec_algorithm,
+             enable_custom_logit_processor=enable_custom_logit_processor,
+             return_hidden_states=any(req.return_hidden_states for req in reqs),
++            # ==========
++            # begin of soft thinking
++            # ==========
++            enable_soft_thinking=model_config.enable_soft_thinking,
++            max_topk=model_config.max_topk,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+ 
+     def batch_size(self):
+@@ -1526,6 +1619,20 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+                 self.sampling_info.grammars = [req.grammar for req in self.reqs]
+             else:
+                 self.sampling_info.grammars = None
++        # ==========
++        # begin of soft thinking
++        # ==========
++        topk_probs = None
++        topk_indices = None
++        if self.model_config.enable_soft_thinking:
++            if self.enable_overlap or self.forward_mode.is_decode():
++                topk_probs = torch.stack([req.topk_prob for req in self.reqs])
++                topk_indices = torch.stack([req.topk_idx for req in self.reqs])
++
++        capture_hidden_mode = self._get_capture_hidden_mode()
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+         global bid
+         bid += 1
+@@ -1558,21 +1665,35 @@ class ScheduleBatch(ScheduleBatchDisaggregationDecodeMixin):
+             input_embeds=self.input_embeds,
+             spec_algorithm=self.spec_algorithm,
+             spec_info=self.spec_info,
+-            capture_hidden_mode=(
+-                CaptureHiddenMode.FULL
+-                if self.return_hidden_states
+-                else (
+-                    getattr(
+-                        self.spec_info, "capture_hidden_mode", CaptureHiddenMode.NULL
+-                    )
+-                    if self.spec_info
+-                    else CaptureHiddenMode.NULL
+-                )
+-            ),
++            capture_hidden_mode=capture_hidden_mode,
+             extend_input_logprob_token_ids=self.extend_input_logprob_token_ids,
+             launch_done=self.launch_done,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            topk_probs=topk_probs,
++            topk_indices=topk_indices,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+-
++    # ==========
++    # begin of soft thinking
++    # ==========
++    def _get_capture_hidden_mode(self):
++        if self.enable_soft_thinking:
++            if self.spec_info is not None:
++                self.spec_info.capture_hidden_mode = CaptureHiddenMode.LAST
++            return CaptureHiddenMode.LAST
++        elif self.return_hidden_states:
++            return CaptureHiddenMode.FULL
++        elif self.spec_info:
++            return getattr(self.spec_info, "capture_hidden_mode", CaptureHiddenMode.NULL)
++        else:
++            return CaptureHiddenMode.NULL
++    # ==========
++    # end of soft thinking
++    # ==========
+     def copy(self):
+         # Only contain fields that will be used by process_batch_result
+         return ScheduleBatch(
+@@ -1656,6 +1777,16 @@ class ModelWorkerBatch:
+     # Overlap event
+     launch_done: Optional[threading.Event] = None
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    # For soft thinking mode
++    topk_probs: Optional[torch.Tensor] = None
++    topk_indices: Optional[torch.Tensor] = None
++    # ==========
++    # end of soft thinking
++    # ==========
++
+ 
+ @triton.jit
+ def write_req_to_token_pool_triton(
+diff --git a/python/sglang/srt/managers/scheduler.py b/python/sglang/srt/managers/scheduler.py
+index 67c2ebc0..23864147 100644
+--- a/python/sglang/srt/managers/scheduler.py
++++ b/python/sglang/srt/managers/scheduler.py
+@@ -427,6 +427,14 @@ class Scheduler(
+         )
+         self.init_disaggregation()
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.enable_soft_thinking = server_args.enable_soft_thinking
++        self.max_topk = server_args.max_topk
++        # ==========
++        # end of soft thinking
++        # ==========
+     def init_tokenizer(self):
+         server_args = self.server_args
+ 
+@@ -440,6 +448,14 @@ class Scheduler(
+             enable_multimodal=server_args.enable_multimodal,
+             dtype=server_args.dtype,
+             quantization=server_args.quantization,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            enable_soft_thinking=server_args.enable_soft_thinking,
++            max_topk=server_args.max_topk,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+         self.is_generation = self.model_config.is_generation
+ 
+@@ -794,6 +810,8 @@ class Scheduler(
+                 bootstrap_host=recv_req.bootstrap_host,
+                 bootstrap_port=recv_req.bootstrap_port,
+                 bootstrap_room=recv_req.bootstrap_room,
++                enable_soft_thinking=self.enable_soft_thinking,
++                max_topk=self.max_topk,
+             )
+             req.tokenizer = self.tokenizer
+ 
+diff --git a/python/sglang/srt/managers/scheduler_output_processor_mixin.py b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
+index ce570b75..8115d8e3 100644
+--- a/python/sglang/srt/managers/scheduler_output_processor_mixin.py
++++ b/python/sglang/srt/managers/scheduler_output_processor_mixin.py
+@@ -124,6 +124,14 @@ class SchedulerOutputProcessorMixin:
+                     if req.grammar is not None:
+                         req.grammar.accept_token(next_token_id)
+                         req.grammar.finished = req.finished()
++                    # ==========
++                    # begin of soft thinking
++                    # ==========
++                    if self.enable_soft_thinking:
++                        req.update_topk_info(logits_output, i)   
++                    # ==========
++                    # end of soft thinking
++                    # ==========
+                 else:
+                     # being chunked reqs' prefill is not finished
+                     req.is_chunked -= 1
+@@ -264,6 +272,15 @@ class SchedulerOutputProcessorMixin:
+                 req.grammar.accept_token(next_token_id)
+                 req.grammar.finished = req.finished()
+ 
++            # ==========
++            # begin of soft thinking
++            # ==========
++            if self.enable_soft_thinking:
++                req.update_topk_info(logits_output, i)
++            # ==========
++            # end of soft thinking
++            # ==========
++
+         if batch.next_batch_sampling_info:
+             batch.next_batch_sampling_info.update_regex_vocab_mask()
+             self.current_stream.synchronize()
+@@ -504,6 +521,15 @@ class SchedulerOutputProcessorMixin:
+                 output_token_ids_logprobs_idx
+             ) = None
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        # Always initialize soft thinking output lists so they exist regardless of flag
++        output_topk_probs_list = []
++        output_topk_indices_list = []
++        # ==========
++        # end of soft thinking
++        # ==========
+         for req in reqs:
+             if req is skip_req:
+                 continue
+@@ -573,7 +599,16 @@ class SchedulerOutputProcessorMixin:
+                     if output_hidden_states is None:
+                         output_hidden_states = []
+                     output_hidden_states.append(req.hidden_states)
+-
++                
++                # ==========
++                # begin of soft thinking
++                # ==========
++                if self.enable_soft_thinking:
++                    output_topk_probs_list.append(req.get_output_topk_prob_list())
++                    output_topk_indices_list.append(req.get_output_topk_idx_list())
++                # ==========
++                # end of soft thinking
++                # ==========
+         # Send to detokenizer
+         if rids:
+             if self.model_config.is_multimodal_gen:
+@@ -606,6 +641,14 @@ class SchedulerOutputProcessorMixin:
+                     output_token_ids_logprobs_val,
+                     output_token_ids_logprobs_idx,
+                     output_hidden_states,
++                    # ==========
++                    # begin of soft thinking
++                    # ==========
++                    output_topk_probs_list,
++                    output_topk_indices_list,
++                    # ==========
++                    # end of soft thinking
++                    # ==========
+                 )
+             )
+ 
+diff --git a/python/sglang/srt/managers/tokenizer_manager.py b/python/sglang/srt/managers/tokenizer_manager.py
+index 82709b09..d9274db5 100644
+--- a/python/sglang/srt/managers/tokenizer_manager.py
++++ b/python/sglang/srt/managers/tokenizer_manager.py
+@@ -171,6 +171,14 @@ class TokenizerManager:
+             enable_multimodal=server_args.enable_multimodal,
+             dtype=server_args.dtype,
+             quantization=server_args.quantization,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            enable_soft_thinking=server_args.enable_soft_thinking,
++            max_topk=server_args.max_topk,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+ 
+         self.is_generation = self.model_config.is_generation
+@@ -353,6 +361,13 @@ class TokenizerManager:
+             self.bootstrap_server = kv_bootstrap_server_class(
+                 self.server_args.disaggregation_bootstrap_port
+             )
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.enable_soft_thinking = server_args.enable_soft_thinking
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+     async def generate_request(
+         self,
+diff --git a/python/sglang/srt/managers/tp_worker.py b/python/sglang/srt/managers/tp_worker.py
+index a07dbfb0..db8115dd 100644
+--- a/python/sglang/srt/managers/tp_worker.py
++++ b/python/sglang/srt/managers/tp_worker.py
+@@ -71,6 +71,14 @@ class TpModelWorker:
+             enable_multimodal=server_args.enable_multimodal,
+             dtype=server_args.dtype,
+             quantization=server_args.quantization,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            enable_soft_thinking=server_args.enable_soft_thinking,
++            max_topk=server_args.max_topk,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+         self.model_runner = ModelRunner(
+             model_config=self.model_config,
+diff --git a/python/sglang/srt/managers/tp_worker_overlap_thread.py b/python/sglang/srt/managers/tp_worker_overlap_thread.py
+index 8aa7f334..39a7c570 100644
+--- a/python/sglang/srt/managers/tp_worker_overlap_thread.py
++++ b/python/sglang/srt/managers/tp_worker_overlap_thread.py
+@@ -46,7 +46,30 @@ def resolve_future_token_ids(input_ids, future_token_ids_map):
+         future_token_ids_map[torch.clamp(-input_ids, min=0)],
+         input_ids,
+     )
+-
++# ==========
++# begin of soft thinking
++# ==========
++# TODO@Ao: 初始化topk info为-1 tensor而不是None
++@torch.compile(dynamic=True, backend=get_compiler_backend())
++def resolve_future_topk_info(
++    topk_probs, topk_indices, future_topk_probs_map, future_topk_indices_map
++):
++    # 直接比较（topk_indices 已经是 Tensor，且 None 已被替换为 -1）
++    mask = topk_indices < 0
++    
++    topk_probs[:] = torch.where(
++        mask,
++        future_topk_probs_map[torch.clamp(-topk_indices, min=0)],
++        topk_probs,
++    )
++    topk_indices[:] = torch.where(
++        mask,
++        future_topk_indices_map[torch.clamp(-topk_indices, min=0)],
++        topk_indices,
++    )
++# ==========
++# end of soft thinking
++# ==========
+ 
+ class TpModelWorkerClient:
+     """A tensor parallel model worker."""
+@@ -84,6 +107,29 @@ class TpModelWorkerClient:
+         self.scheduler_stream = torch.get_device_module(self.device).current_stream()
+         if self.device == "cpu":
+             self.scheduler_stream.synchronize = lambda: None  # No-op for CPU
++        
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.enable_soft_thinking = server_args.enable_soft_thinking
++        if self.enable_soft_thinking:
++            self.max_topk = server_args.max_topk
++            self.think_end_str = server_args.think_end_str
++            self.future_topk_probs_map = torch.full(
++                (self.max_running_requests * 5, self.max_topk),
++                float('nan'),  # or 0.0
++                dtype=self.worker.model_runner.dtype,
++                device=self.device,
++            )
++            self.future_topk_indices_map = torch.full(
++                (self.max_running_requests * 5, self.max_topk),
++                -1,  # Sentinel value
++                dtype=torch.int64,
++                device=self.device,
++            )
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+     def get_worker_info(self):
+         return self.worker.get_worker_info()
+@@ -137,6 +183,46 @@ class TpModelWorkerClient:
+             # Resolve future tokens in the input
+             input_ids = model_worker_batch.input_ids
+             resolve_future_token_ids(input_ids, self.future_token_ids_map)
++            # ==========
++            # begin of soft thinking
++            # ==========
++            if self.enable_soft_thinking:
++                topk_probs = model_worker_batch.topk_probs
++                topk_indices = model_worker_batch.topk_indices
++                sampling_info = model_worker_batch.sampling_info
++                soft_thinking_mask = sampling_info.soft_thinking_modes  # [batch_size]
++                # TODO: 这个逻辑有问题，是string
++                think_end_mask = (input_ids == self.think_end_str)  # [batch_size]
++                
++                # Only process sequences where soft_thinking_modes=True and input_id=think_end_str
++                update_mask = soft_thinking_mask & think_end_mask
++                
++                if update_mask.any():
++                    # Reset soft_thinking_modes for matching sequences
++                    sampling_info.soft_thinking_modes[update_mask] = False
++                    
++                    # Reinitialize topk_probs and topk_indices as one-hot for matching sequences
++                    topk_probs[update_mask] = float('nan')
++                    topk_indices[update_mask] = -1
++                    
++                    # Set one-hot probabilities and store input_id at the first position
++                    topk_probs[update_mask, 0] = 1.0  # One-hot probability at index 0
++                    topk_indices[update_mask, 0] = input_ids[update_mask]
++
++                # Update future_topk_info
++                resolve_future_topk_info(
++                    topk_probs, topk_indices, 
++                    self.future_topk_probs_map, 
++                    self.future_topk_indices_map,
++                )
++                
++                batch_len = len(model_worker_batch.seq_lens)
++                future_slice = slice(future_token_ids_ct + 1, future_token_ids_ct + 1 + batch_len)
++                self.future_topk_probs_map[future_slice] = topk_probs
++                self.future_topk_indices_map[future_slice] = topk_indices
++            # ==========
++            # end of soft thinking
++            # ==========
+ 
+             # Run forward
+             logits_output, next_token_ids = self.worker.forward_batch_generation(
+diff --git a/python/sglang/srt/model_executor/cuda_graph_runner.py b/python/sglang/srt/model_executor/cuda_graph_runner.py
+index ead9bead..49e51385 100644
+--- a/python/sglang/srt/model_executor/cuda_graph_runner.py
++++ b/python/sglang/srt/model_executor/cuda_graph_runner.py
+@@ -220,9 +220,16 @@ class CudaGraphRunner:
+         if self.enable_torch_compile:
+             set_torch_compile_config()
+ 
++        self.enable_soft_thinking = model_runner.server_args.enable_soft_thinking
++        if self.enable_soft_thinking:
++            self.max_topk = model_runner.server_args.max_topk
++
+         # Graph inputs
+         with torch.device("cuda"):
+-            self.input_ids = torch.zeros((self.max_num_token,), dtype=torch.int64)
++            # ==========
++            # begin of soft thinking
++            # ==========
++            self.input_ids = None if self.enable_soft_thinking else torch.zeros((self.max_num_token,), dtype=torch.int64) 
+             self.req_pool_indices = torch.zeros((self.max_bs,), dtype=torch.int32)
+             self.seq_lens = torch.full(
+                 (self.max_bs,), self.seq_len_fill_value, dtype=torch.int32
+@@ -230,6 +237,11 @@ class CudaGraphRunner:
+             self.out_cache_loc = torch.zeros((self.max_num_token,), dtype=torch.int64)
+             self.positions = torch.zeros((self.max_num_token,), dtype=torch.int64)
+             self.mrope_positions = torch.zeros((3, self.max_bs), dtype=torch.int64)
++            self.topk_probs = torch.zeros((self.max_bs, self.max_topk), dtype=self.model_runner.dtype) if self.enable_soft_thinking else None
++            self.topk_indices = torch.zeros((self.max_bs, self.max_topk), dtype=torch.int64) if self.enable_soft_thinking else None
++            # ==========
++            # end of soft thinking
++            # ==================
+ 
+             # Speculative_inference
+             if (
+@@ -370,7 +382,20 @@ class CudaGraphRunner:
+         num_tokens = bs * self.num_tokens_per_bs
+ 
+         # Graph inputs
+-        input_ids = self.input_ids[:num_tokens]
++        # ==========
++        # begin of soft thinking
++        # ==========
++        if self.enable_soft_thinking:
++            input_ids = None
++            topk_probs = self.topk_probs[:bs]
++            topk_indices = self.topk_indices[:bs]
++        else:
++            input_ids = self.input_ids[:num_tokens]
++            topk_probs = None
++            topk_indices = None
++        # ==========
++        # end of soft thinking
++        # ==========
+         req_pool_indices = self.req_pool_indices[:bs]
+         seq_lens = self.seq_lens[:bs]
+         out_cache_loc = self.out_cache_loc[:num_tokens]
+@@ -399,10 +424,18 @@ class CudaGraphRunner:
+             gathered_buffer = None
+ 
+         spec_info = self.get_spec_info(num_tokens)
+-        if self.capture_hidden_mode != CaptureHiddenMode.FULL:
++        # ==========
++        # begin of soft thinking
++        # ==========
++        if self.enable_soft_thinking:
++            self.capture_hidden_mode = CaptureHiddenMode.LAST
++        elif self.capture_hidden_mode != CaptureHiddenMode.FULL:
+             self.capture_hidden_mode = (
+                 spec_info.capture_hidden_mode if spec_info else CaptureHiddenMode.NULL
+             )
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+         forward_batch = ForwardBatch(
+             forward_mode=self.capture_forward_mode,
+@@ -424,6 +457,8 @@ class CudaGraphRunner:
+             spec_algorithm=self.model_runner.spec_algorithm,
+             spec_info=spec_info,
+             capture_hidden_mode=self.capture_hidden_mode,
++            topk_probs=topk_probs,
++            topk_indices=topk_indices,
+         )
+ 
+         # Attention backend
+@@ -460,9 +495,18 @@ class CudaGraphRunner:
+ 
+     def recapture_if_needed(self, forward_batch: ForwardBatch):
+         # If the capture_hidden_mode changes, we need to recapture the graph
+-        hidden_mode_from_spec_info = getattr(
+-            forward_batch.spec_info, "capture_hidden_mode", CaptureHiddenMode.NULL
+-        )
++        # ==========
++        # begin of soft thinking
++        # ==========
++        if self.enable_soft_thinking:
++            hidden_mode_from_spec_info = CaptureHiddenMode.LAST
++        else:
++            hidden_mode_from_spec_info = getattr(
++                forward_batch.spec_info, "capture_hidden_mode", CaptureHiddenMode.NULL
++            )
++        # ==========
++        # end of soft thinking
++        # ==========
+         if (
+             forward_batch.capture_hidden_mode == CaptureHiddenMode.FULL
+             and self.capture_hidden_mode != CaptureHiddenMode.FULL
+@@ -495,7 +539,21 @@ class CudaGraphRunner:
+             self.out_cache_loc.zero_()
+ 
+         # Common inputs
+-        self.input_ids[:raw_num_token].copy_(forward_batch.input_ids)
++        # ==========
++        # begin of soft thinking
++        # ==========
++        if self.enable_soft_thinking:
++            self.topk_probs[:raw_bs].copy_(
++                forward_batch.topk_probs
++            )
++            self.topk_indices[:raw_bs].copy_(
++                forward_batch.topk_indices
++            )
++        else:
++            self.input_ids[:raw_num_token].copy_(forward_batch.input_ids)
++        # ==========
++        # end of soft thinking
++        # ==========
+         self.req_pool_indices[:raw_bs].copy_(forward_batch.req_pool_indices)
+         self.seq_lens[:raw_bs].copy_(forward_batch.seq_lens)
+         self.out_cache_loc[:raw_num_token].copy_(forward_batch.out_cache_loc)
+@@ -539,7 +597,16 @@ class CudaGraphRunner:
+             self.replay_prepare(forward_batch)
+         else:
+             # In speculative decoding, these two fields are still needed.
+-            self.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
++            if self.enable_soft_thinking:
++                bs = forward_batch.batch_size
++                self.topk_probs[: bs].copy_(
++                    forward_batch.topk_probs
++                )
++                self.topk_indices[: bs].copy_(
++                    forward_batch.topk_indices
++                )
++            else:
++                self.input_ids[: self.raw_num_token].copy_(forward_batch.input_ids)
+             self.positions[: self.raw_num_token].copy_(forward_batch.positions)
+ 
+         # Replay
+diff --git a/python/sglang/srt/model_executor/forward_batch_info.py b/python/sglang/srt/model_executor/forward_batch_info.py
+index e493dec7..2619c680 100644
+--- a/python/sglang/srt/model_executor/forward_batch_info.py
++++ b/python/sglang/srt/model_executor/forward_batch_info.py
+@@ -251,6 +251,15 @@ class ForwardBatch:
+     # For Qwen2-VL
+     mrope_positions: torch.Tensor = None
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    topk_probs: Optional[torch.Tensor] = None
++    topk_indices: Optional[torch.Tensor] = None
++    # ==========
++    # end of soft thinking
++    # ==========
++
+     @classmethod
+     def init_new(
+         cls,
+@@ -290,6 +299,14 @@ class ForwardBatch:
+             capture_hidden_mode=batch.capture_hidden_mode,
+             input_embeds=batch.input_embeds,
+             extend_input_logprob_token_ids_gpu=extend_input_logprob_token_ids_gpu,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            topk_probs=batch.topk_probs,
++            topk_indices=batch.topk_indices,
++            # ==========
++            # end of soft thinking
++            # ==========
+         )
+ 
+         # For DP attention
+diff --git a/python/sglang/srt/model_executor/model_runner.py b/python/sglang/srt/model_executor/model_runner.py
+index 3eb79865..a982b7f7 100644
+--- a/python/sglang/srt/model_executor/model_runner.py
++++ b/python/sglang/srt/model_executor/model_runner.py
+@@ -183,6 +183,14 @@ class ModelRunner:
+         # If it is a draft model, tp_group can be different
+         self.initialize(min_per_gpu_memory)
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.enable_soft_thinking = server_args.enable_soft_thinking
++        # ==========
++        # end of soft thinking
++        # ==========
++
+     def initialize(self, min_per_gpu_memory: float):
+         server_args = self.server_args
+         self.memory_saver_adapter = TorchMemorySaverAdapter.create(
+@@ -987,9 +995,22 @@ class ModelRunner:
+ 
+     def forward_decode(self, forward_batch: ForwardBatch):
+         self.attn_backend.init_forward_metadata(forward_batch)
+-        return self.model.forward(
+-            forward_batch.input_ids, forward_batch.positions, forward_batch
+-        )
++        # ==========
++        # begin of soft thinking
++        # ==========
++        if self.enable_soft_thinking:
++            return self.model.forward(
++                None, 
++                forward_batch.positions, 
++                forward_batch,
++            )
++        else:
++            return self.model.forward(
++                forward_batch.input_ids, forward_batch.positions, forward_batch
++            )
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+     def forward_extend(
+         self, forward_batch: ForwardBatch, skip_attn_backend_init: bool = False
+@@ -1084,13 +1105,22 @@ class ModelRunner:
+         self._preprocess_logits(logits_output, forward_batch.sampling_info)
+ 
+         # Sample the next tokens
++        # ==========
++        # begin of soft thinking
++        # ==========
++
+         next_token_ids = self.sampler(
+             logits_output,
+             forward_batch.sampling_info,
+             forward_batch.return_logprob,
+             forward_batch.top_logprobs_nums,
+-            forward_batch.token_ids_logprobs,
+-        )
++            forward_batch.token_ids_logprobs,  
++            enable_soft_thinking=self.enable_soft_thinking,
++        )   
++
++        # ==========
++        # end of soft thinking
++        # ==========
+         return next_token_ids
+ 
+     @property
+diff --git a/python/sglang/srt/models/qwen2.py b/python/sglang/srt/models/qwen2.py
+index 4b518ecc..2a4b6fb2 100644
+--- a/python/sglang/srt/models/qwen2.py
++++ b/python/sglang/srt/models/qwen2.py
+@@ -264,6 +264,14 @@ class Qwen2Model(nn.Module):
+             prefix=add_prefix("layers", prefix),
+         )
+         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
++        
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.tp_size = get_tensor_model_parallel_world_size()
++        # ==========
++        # end of soft thinking
++        # ==========
+ 
+     def get_input_embedding(self, input_ids: torch.Tensor) -> torch.Tensor:
+         if hasattr(self.config, "scale_emb"):
+@@ -281,10 +289,25 @@ class Qwen2Model(nn.Module):
+         forward_batch: ForwardBatch,
+         input_embeds: torch.Tensor = None,
+     ) -> torch.Tensor:
+-        if input_embeds is None:
++        # ==========
++        # begin of soft thinking
++        # ==========
++        if forward_batch.topk_probs is not None and forward_batch.topk_indices is not None:
++            if self.tp_size > 1:
++                hidden_states = self.embed_tokens.weighted_forward_tp(
++                    forward_batch.topk_probs, forward_batch.topk_indices
++                )
++            else:
++                hidden_states = self.embed_tokens.weighted_forward(
++                    forward_batch.topk_probs, forward_batch.topk_indices
++                )  
++        elif input_embeds is None:
+             hidden_states = self.embed_tokens(input_ids)
+         else:
+             hidden_states = input_embeds
++        # ==========
++        # end of soft thinking
++        # ==========
+         residual = None
+         for i in range(len(self.layers)):
+             layer = self.layers[i]
+diff --git a/python/sglang/srt/sampling/sampling_batch_info.py b/python/sglang/srt/sampling/sampling_batch_info.py
+index 66e6552c..33fcbdc2 100644
+--- a/python/sglang/srt/sampling/sampling_batch_info.py
++++ b/python/sglang/srt/sampling/sampling_batch_info.py
+@@ -27,8 +27,17 @@ class SamplingBatchInfo:
+     # Whether all requests use greedy sampling
+     is_all_greedy: bool
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    is_all_no_noise: bool
++    # ==========
++    # end of soft thinking
++    # ==========
++
+     # Whether any request needs min_p sampling
+     need_min_p_sampling: bool
++    need_after_thinking_min_p_sampling: bool
+ 
+     # Masking tensors for grammar-guided structured outputs
+     vocab_size: int
+@@ -55,6 +64,23 @@ class SamplingBatchInfo:
+     # Device
+     device: str = "cuda"
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++
++    enable_soft_thinking: bool = False
++    soft_thinking_modes: Optional[torch.Tensor] = None
++    max_topk: Optional[int] = None
++    # After thinking sampling params
++    after_thinking_temperatures: Optional[torch.Tensor] = None
++    after_thinking_top_ps: Optional[torch.Tensor] = None
++    after_thinking_top_ks: Optional[torch.Tensor] = None
++    after_thinking_min_ps: Optional[torch.Tensor] = None
++    dirichlet_alphas: Optional[torch.Tensor] = None
++    # ==========
++    # end of soft thinking
++    # ==========
++
+     @classmethod
+     def from_schedule_batch(cls, batch: ScheduleBatch, vocab_size: int):
+         reqs = batch.reqs
+@@ -77,6 +103,33 @@ class SamplingBatchInfo:
+             [r.sampling_params.min_p for r in reqs], dtype=torch.float
+         ).to(device, non_blocking=True)
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        after_thinking_temperatures = (
++            torch.tensor(
++                [r.sampling_params.after_thinking_temperature for r in reqs],
++                dtype=torch.float
++            )
++            .view(-1, 1)
++            .to(device, non_blocking=True)
++        )
++        after_thinking_top_ps = torch.tensor(
++            [r.sampling_params.after_thinking_top_p for r in reqs], dtype=torch.float
++        ).to(device, non_blocking=True)
++        after_thinking_top_ks = torch.tensor(
++            [r.sampling_params.after_thinking_top_k for r in reqs], dtype=torch.int32
++        ).to(device, non_blocking=True)
++        after_thinking_min_ps = torch.tensor(
++            [r.sampling_params.after_thinking_min_p for r in reqs], dtype=torch.float
++        ).to(device, non_blocking=True)
++        dirichlet_alphas = torch.tensor(
++            [r.sampling_params.dirichlet_alpha for r in reqs], dtype=torch.float
++        ).to(device, non_blocking=True)
++        # ==========
++        # end of soft thinking
++        # ==========
++
+         # Check if any request has custom logit processor
+         has_custom_logit_processor = (
+             batch.enable_custom_logit_processor  # check the flag first.
+@@ -127,12 +180,42 @@ class SamplingBatchInfo:
+             },
+         )
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        enable_soft_thinking = batch.enable_soft_thinking
++        if enable_soft_thinking:
++            soft_thinking_modes = torch.tensor([req.sampling_params.soft_thinking_mode for req in reqs], dtype=torch.bool).to(device, non_blocking=True)
++            max_topk = batch.max_topk
++        else:
++            soft_thinking_modes = None
++            max_topk = None
++        # ==========
++        # end of soft thinking
++        # ==========
++
+         ret = cls(
+             temperatures=temperatures,
+             top_ps=top_ps,
+             top_ks=top_ks,
+             min_ps=min_ps,
++            # ==========
++            # begin of soft thinking
++            # ==========
++            after_thinking_temperatures=after_thinking_temperatures,
++            after_thinking_top_ps=after_thinking_top_ps,
++            after_thinking_top_ks=after_thinking_top_ks,
++            after_thinking_min_ps=after_thinking_min_ps,
++            dirichlet_alphas=dirichlet_alphas,
+             is_all_greedy=all(r.sampling_params.top_k <= 1 for r in reqs),
++            is_all_no_noise=all(r.sampling_params.dirichlet_alpha >= 1.0e6 for r in reqs),
++            need_after_thinking_min_p_sampling=any(r.sampling_params.after_thinking_min_p > 0 for r in reqs),
++            enable_soft_thinking=batch.enable_soft_thinking,
++            soft_thinking_modes=soft_thinking_modes,
++            max_topk=max_topk,
++            # ==========
++            # end of soft thinking
++            # ==========
+             need_min_p_sampling=any(r.sampling_params.min_p > 0 for r in reqs),
+             vocab_size=vocab_size,
+             penalizer_orchestrator=penalizer_orchestrator,
+@@ -202,12 +285,21 @@ class SamplingBatchInfo:
+         if self.has_custom_logit_processor:
+             self._filter_batch_custom_logit_processor(keep_indices, keep_indices_device)
+ 
+-        for item in [
++        filter_list = [
+             "temperatures",
+             "top_ps",
+             "top_ks",
+             "min_ps",
+-        ]:
++        ]
++        if self.enable_soft_thinking:
++            filter_list.append("soft_thinking_modes")
++            filter_list.append("after_thinking_temperatures")
++            filter_list.append("after_thinking_top_ps")
++            filter_list.append("after_thinking_top_ks")
++            filter_list.append("after_thinking_min_ps")
++            filter_list.append("dirichlet_alphas")
++        
++        for item in filter_list:
+             value = getattr(self, item, None)
+             setattr(self, item, value[keep_indices_device])
+ 
+@@ -297,15 +389,27 @@ class SamplingBatchInfo:
+         # Note: becasue the __len()__ operator is defined on the temperatures tensor,
+         # please make sure any merge operation with len(self) or len(other) is done before
+         # the merge operation of the temperatures tensor below.
+-        for item in [
++        merge_list = [
+             "temperatures",
+             "top_ps",
+             "top_ks",
+             "min_ps",
+-        ]:
++        ]
++        if self.enable_soft_thinking:
++            merge_list.append("soft_thinking_modes")
++            merge_list.append("after_thinking_temperatures")
++            merge_list.append("after_thinking_top_ps")
++            merge_list.append("after_thinking_top_ks")
++            merge_list.append("after_thinking_min_ps")
++            merge_list.append("dirichlet_alphas")
++
++        for item in merge_list:
+             self_val = getattr(self, item, None)
+             other_val = getattr(other, item, None)
+             setattr(self, item, torch.cat([self_val, other_val]))
+ 
+         self.is_all_greedy |= other.is_all_greedy
++        self.is_all_no_noise |= other.is_all_no_noise
+         self.need_min_p_sampling |= other.need_min_p_sampling
++        self.need_after_thinking_min_p_sampling |= other.need_after_thinking_min_p_sampling
++
+diff --git a/python/sglang/srt/sampling/sampling_params.py b/python/sglang/srt/sampling/sampling_params.py
+index 7c77a204..0e889446 100644
+--- a/python/sglang/srt/sampling/sampling_params.py
++++ b/python/sglang/srt/sampling/sampling_params.py
+@@ -12,7 +12,7 @@
+ # limitations under the License.
+ # ==============================================================================
+ """Sampling parameters for text generation."""
+-
++import torch
+ from typing import Any, Dict, List, Optional, Union
+ 
+ _SAMPLING_EPS = 1e-6
+@@ -36,6 +36,18 @@ class SamplingParams:
+         top_p: float = 1.0,
+         top_k: int = -1,
+         min_p: float = 0.0,
++        # ==========
++        # begin of soft thinking
++        # ==========
++        after_thinking_temperature: float = 1.0,
++        after_thinking_top_p: float = 1.0,
++        after_thinking_top_k: int = -1,
++        after_thinking_min_p: float = 0.0,
++        dirichlet_alpha: float = 1.0,
++        think_end_str: Optional[str] = None,
++        # ==========
++        # end of soft thinking
++        # ==========
+         frequency_penalty: float = 0.0,
+         presence_penalty: float = 0.0,
+         repetition_penalty: float = 1.0,
+@@ -61,6 +73,19 @@ class SamplingParams:
+         self.top_p = top_p
+         self.top_k = top_k
+         self.min_p = min_p
++        # ==========
++        # begin of soft thinking
++        # ==========
++        self.after_thinking_temperature = after_thinking_temperature
++        self.after_thinking_top_p = after_thinking_top_p
++        self.after_thinking_top_k = after_thinking_top_k
++        self.after_thinking_min_p = after_thinking_min_p
++        self.dirichlet_alpha = dirichlet_alpha
++        self.soft_thinking_mode = None
++        self.think_end_str = think_end_str
++        # ==========
++        # end of soft thinking
++        # ==========
+         self.frequency_penalty = frequency_penalty
+         self.presence_penalty = presence_penalty
+         self.repetition_penalty = repetition_penalty
+@@ -81,8 +106,13 @@ class SamplingParams:
+             # top_k = 1 means greedy sampling
+             self.temperature = 1.0
+             self.top_k = 1
++        if 0 <= self.after_thinking_temperature < _SAMPLING_EPS:
++            self.after_thinking_temperature = 1.0
++            self.after_thinking_top_k = 1
+         if self.top_k == -1:
+             self.top_k = 1 << 30  # whole vocabulary
++        if self.after_thinking_top_k == -1:
++            self.after_thinking_top_k = 1 << 30  # whole vocabulary
+ 
+     def verify(self):
+         if self.temperature < 0.0:
+@@ -97,6 +127,22 @@ class SamplingParams:
+             raise ValueError(
+                 f"top_k must be -1 (disable) or at least 1, got {self.top_k}."
+             )
++        if self.after_thinking_temperature < 0.0:
++            raise ValueError(
++                f"after_thinking_temperature must be non-negative, got {self.after_thinking_temperature}."
++            )
++        if not 0.0 < self.after_thinking_top_p <= 1.0:
++            raise ValueError(f"after_thinking_top_p must be in (0, 1], got {self.after_thinking_top_p}.")
++        if not 0.0 <= self.after_thinking_min_p <= 1.0:
++            raise ValueError(f"after_thinking_min_p must be in [0, 1], got {self.after_thinking_min_p}.")
++        if self.after_thinking_top_k < 1 or self.after_thinking_top_k == -1:
++            raise ValueError(
++                f"after_thinking_top_k must be -1 (disable) or at least 1, got {self.after_thinking_top_k}."
++            )
++        if self.dirichlet_alpha < 0.0:
++            raise ValueError(
++                f"dirichlet_alpha must be non-negative, got {self.dirichlet_alpha}."
++            )
+         if not -2.0 <= self.frequency_penalty <= 2.0:
+             raise ValueError(
+                 "frequency_penalty must be in [-2, 2], got "
+@@ -151,3 +197,7 @@ class SamplingParams:
+                 else:
+                     stop_str_max_len = max(stop_str_max_len, len(stop_str))
+             self.stop_str_max_len = stop_str_max_len
++
++    def post_init_soft_thinking_mode(self):
++        # TODO: 换成cpu的，然后init的时候再传输，topk也是一样，会造成主卡显存不足
++        self.soft_thinking_mode = torch.tensor(True, dtype=torch.bool, device='cuda') 
+\ No newline at end of file
+diff --git a/python/sglang/srt/server_args.py b/python/sglang/srt/server_args.py
+index 7d03e003..53b45619 100644
+--- a/python/sglang/srt/server_args.py
++++ b/python/sglang/srt/server_args.py
+@@ -197,6 +197,16 @@ class ServerArgs:
+     disaggregation_transfer_backend: str = "mooncake"
+     disaggregation_ib_device: Optional[str] = None
+ 
++    # ==========
++    # begin of soft thinking
++    # ==========
++    enable_soft_thinking: bool = False
++    think_end_str: str = "</think>"
++    max_topk: int = 30
++    # ==========
++    # end of soft thinking
++    # ==========
++
+     def __post_init__(self):
+         # Expert parallelism
+         if self.enable_ep_moe:
+@@ -1161,6 +1171,30 @@ class ServerArgs:
+             help="Adopt base image processor instead of fast image processor.",
+         )
+ 
++        # ==========
++        # begin of soft thinking
++        # ==========
++        # Soft thinking mode
++        parser.add_argument(
++            "--enable-soft-thinking",
++            action="store_true",
++            help="Enable soft thinking mode"
++        )
++        
++        parser.add_argument(
++            "--think-end-str",
++            type=str,
++            default="</think>",
++        )
++        parser.add_argument(
++            "--max-topk",
++            type=int,
++            default=ServerArgs.max_topk,
++        )
++        # ==========
++        # end of soft thinking
++        # ==========
++
+         # Server warmups
+         parser.add_argument(
+             "--warmups",
